@@ -82,6 +82,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,21 +115,24 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ultrahdr.processing.HdrIndex
 import com.example.ultrahdr.processing.LocalPhoto
 import com.example.ultrahdr.processing.LocalPhotos
 import com.example.ultrahdr.processing.PhotoAccess
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Locale
 
 /** Everything the photo grid can ask for. */
 class GalleryActions(
     val close: () -> Unit = {},
     val chooseAlbum: (String?) -> Unit = {},
+    val chooseNotHdr: () -> Unit = {},
     val toggle: (Long) -> Unit = {},
     val toggleAll: (List<Long>) -> Unit = {},
     val clearSelection: () -> Unit = {},
@@ -136,6 +140,7 @@ class GalleryActions(
     /** The toast's time is up: the cleared selection can no longer come back. */
     val forgetCleared: () -> Unit = {},
     val convert: () -> Unit = {},
+    val removeHdr: () -> Unit = {},
     val allowAccess: () -> Unit = {},
     val googlePhotos: () -> Unit = {}
 )
@@ -160,12 +165,17 @@ fun GalleryPage(
         val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val albums = remember(state.photos) { LocalPhotos.albums(state.photos) }
-        val shown = remember(state.photos, state.album) {
-            if (state.album == null) state.photos else state.photos.filter { it.album == state.album }
+        val shown = remember(state.photos, state.album, state.notHdrTab, state.notHdr) {
+            when {
+                state.notHdrTab -> state.photos.filter { it.id in state.notHdr }
+                state.album == null -> state.photos
+                else -> state.photos.filter { it.album == state.album }
+            }
         }
+        val checking = state.checked.takeIf { state.notHdrTab }
         val shownIds = remember(shown) { shown.map { it.id } }
         val grid = rememberLazyGridState()
-        LaunchedEffect(state.album) { grid.scrollToItem(0) }
+        LaunchedEffect(state.album, state.notHdrTab) { grid.scrollToItem(0) }
         val count = state.selected.size
         // Circles fade in once picking has started, as in Samsung's own selection mode. One fade
         // for the whole grid, read while drawing, so tiles don't each run and recompose their own.
@@ -183,7 +193,7 @@ fun GalleryPage(
                 .background(look.header)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
         ) {
-            Header(m, look, statusTop, count, actions.googlePhotos)
+            Header(m, look, statusTop, count, actions.removeHdr, actions.googlePhotos)
 
             // The sheet: black, rounded at the top, 96 dp down.
             Box(
@@ -222,6 +232,18 @@ fun GalleryPage(
                                 thumbnail = thumbnail
                             )
                         }
+                        // More may still turn up below, so the end of the list says so.
+                        if (checking != null && shown.isNotEmpty()) {
+                            item(key = "checking", span = { GridItemSpan(maxLineSpan) }, contentType = "checking") {
+                                Text(
+                                    text = checkingText(checking, state.photos.size),
+                                    style = m.text(14f),
+                                    color = look.dim,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = m(20f))
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -241,8 +263,10 @@ fun GalleryPage(
                         look = look,
                         albums = albums,
                         chosen = state.album,
+                        notHdrTab = state.notHdrTab,
                         allPicked = shownIds.isNotEmpty() && state.selected.containsAll(shownIds),
                         onChoose = actions.chooseAlbum,
+                        onNotHdr = actions.chooseNotHdr,
                         onPickAll = { actions.toggleAll(shownIds) }
                     )
                 }
@@ -250,6 +274,8 @@ fun GalleryPage(
                 val message = when {
                     state.loading -> null
                     state.access == PhotoAccess.NONE -> "Allow photo access to see your photos here."
+                    shown.isEmpty() && checking != null -> checkingText(checking, state.photos.size)
+                    shown.isEmpty() && state.notHdrTab && state.photos.isNotEmpty() -> "Every photo here is HDR already."
                     shown.isEmpty() -> "No photos here."
                     else -> null
                 }
@@ -276,6 +302,9 @@ fun GalleryPage(
         }
     }
 }
+
+private fun checkingText(checked: Int, total: Int): String =
+    String.format(Locale.US, "Checking your photos, %,d of %,d", checked, total)
 
 /** Enhance-X sizes its screens from a 360 dp design, scaled by the screen's width. */
 private class Metrics(val scale: Float) {
@@ -371,7 +400,7 @@ private fun rememberLook(): Look {
 
 /** "Ultra HDR | Select photos", as Enhance-X writes "Enhance-X | Cinematic glow". */
 @Composable
-private fun Header(m: Metrics, look: Look, statusTop: Dp, count: Int, onGooglePhotos: () -> Unit) {
+private fun Header(m: Metrics, look: Look, statusTop: Dp, count: Int, onRemoveHdr: () -> Unit, onGooglePhotos: () -> Unit) {
     val top = maxOf(m(52f), statusTop + 6.dp)
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = top, start = m(20f), end = m(6f)).height(m(30f)),
@@ -404,6 +433,15 @@ private fun Header(m: Metrics, look: Look, statusTop: Dp, count: Int, onGooglePh
                 shape = RoundedCornerShape(24.dp),
                 containerColor = MaterialTheme.colorScheme.surface
             ) {
+                // Works on the picked photos, so it waits for some to be picked.
+                DropdownMenuItem(
+                    text = { Text("Remove HDR", style = MaterialTheme.typography.bodyLarge) },
+                    enabled = count > 0,
+                    onClick = {
+                        menu = false
+                        onRemoveHdr()
+                    }
+                )
                 DropdownMenuItem(
                     text = { Text("Google Photos", style = MaterialTheme.typography.bodyLarge) },
                     onClick = {
@@ -416,6 +454,8 @@ private fun Header(m: Metrics, look: Look, statusTop: Dp, count: Int, onGooglePh
     }
 }
 
+private const val NOT_HDR_TAB = "not hdr"
+
 /** Pill tabs for the albums, and the round button that picks every photo in the tab. */
 @Composable
 private fun TabRow(
@@ -423,8 +463,10 @@ private fun TabRow(
     look: Look,
     albums: List<String>,
     chosen: String?,
+    notHdrTab: Boolean,
     allPicked: Boolean,
     onChoose: (String?) -> Unit,
+    onNotHdr: () -> Unit,
     onPickAll: () -> Unit
 ) {
     Row(
@@ -433,9 +475,21 @@ private fun TabRow(
     ) {
         // The chosen tab is kept in view, also when the grid opens again on an album further along.
         val tabs = rememberLazyListState()
-        LaunchedEffect(chosen, albums) {
-            val index = if (chosen == null) 0 else albums.indexOf(chosen) + 1
-            if (index >= 0) tabs.animateScrollToItem(index)
+        val fade = m(20f)
+        val fadePx = with(LocalDensity.current) { fade.roundToPx() }
+        LaunchedEffect(chosen, notHdrTab, albums) {
+            val album = albums.indexOf(chosen)
+            when {
+                notHdrTab -> {
+                    // Second in the row, so on a phone its end would sit under the fade. The row moves
+                    // just far enough to clear it, which leaves "All" in view too.
+                    val row = snapshotFlow { tabs.layoutInfo }.first { it.viewportSize.width > 0 }
+                    val tab = row.visibleItemsInfo.firstOrNull { it.key == NOT_HDR_TAB }?.size ?: 0
+                    tabs.animateScrollToItem(1, tab + fadePx - (row.viewportSize.width - row.beforeContentPadding))
+                }
+                chosen == null -> tabs.animateScrollToItem(0)
+                album >= 0 -> tabs.animateScrollToItem(album + 2)
+            }
         }
         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
             LazyRow(
@@ -446,8 +500,10 @@ private fun TabRow(
                 horizontalArrangement = Arrangement.spacedBy(m(6f)),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                item(key = "all") { AlbumTab(m, look, "All", chosen == null) { onChoose(null) } }
-                items(albums, key = { it }) { album ->
+                item(key = "all") { AlbumTab(m, look, "All", chosen == null && !notHdrTab) { onChoose(null) } }
+                // The photos there is still something to do for, from every album.
+                item(key = NOT_HDR_TAB) { AlbumTab(m, look, "Not HDR", notHdrTab, onNotHdr) }
+                items(albums, key = { "album $it" }) { album ->
                     AlbumTab(m, look, LocalPhotos.albumLabel(album), chosen == album) { onChoose(album) }
                 }
             }
@@ -455,7 +511,7 @@ private fun TabRow(
             Box(
                 Modifier
                     .align(Alignment.CenterEnd)
-                    .width(m(20f))
+                    .width(fade)
                     .fillMaxHeight()
                     .background(Brush.horizontalGradient(0f to look.sheet.copy(alpha = 0f), 1f to look.sheet))
             )
@@ -810,11 +866,11 @@ fun GalleryThumb(photo: LocalPhoto, modifier: Modifier = Modifier) {
     val bitmap by produceState(Thumbs.bitmap(key), key) {
         if (value == null) value = withContext(Thumbs.io) { Thumbs.load(context, photo, px) }
     }
-    val hdr by produceState(Thumbs.hdr(key), key) {
+    val hdr by produceState(HdrIndex.known(photo), key) {
         if (value == null) {
             // A tile that only flies past in a fling is gone before this, so its file is never read.
             delay(Thumbs.LABEL_WAIT_MS)
-            value = withContext(Thumbs.labelIo) { Thumbs.checkHdr(context, photo) }
+            value = withContext(Thumbs.labelIo) { HdrIndex.check(context, photo) }
         }
     }
     Box(modifier) {
@@ -840,11 +896,9 @@ private object Thumbs {
     private val bitmaps = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 8).toInt()) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
-    private val hdrFlags = ConcurrentHashMap<String, Boolean>()
 
-    fun key(photo: LocalPhoto) = "${photo.id}:${photo.modified}:${photo.size}"
+    fun key(photo: LocalPhoto) = HdrIndex.key(photo)
     fun bitmap(key: String): Bitmap? = bitmaps.get(key)
-    fun hdr(key: String): Boolean? = hdrFlags[key]
 
     fun load(context: Context, photo: LocalPhoto, px: Int): Bitmap? =
         runCatching { context.contentResolver.loadThumbnail(photo.uri, Size(px, px), null) }
@@ -873,7 +927,4 @@ private object Thumbs {
         if (scaled !== bitmap) bitmap.recycle()
         return scaled
     }
-
-    fun checkHdr(context: Context, photo: LocalPhoto): Boolean =
-        LocalPhotos.looksHdr(context, photo.uri).also { hdrFlags[key(photo)] = it }
 }

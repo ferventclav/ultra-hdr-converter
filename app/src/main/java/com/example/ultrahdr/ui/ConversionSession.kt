@@ -1,5 +1,6 @@
 package com.example.ultrahdr.ui
 
+import android.net.Uri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +26,8 @@ internal object ConversionSession {
     /** Deleting the last Undo list. A new batch waits for it, so it never deletes the new list. */
     var undoCleanup: Job? = null
     var writeRequestFor = WriteRequestFor.CONVERT
+    /** Photos still to be asked about, when a batch is too big for one of Android's requests. */
+    var writeRequestsLeft: List<List<Uri>> = emptyList()
 
     /** The app's screens on show right now. A finished batch only gets a notification when this is 0. */
     @Volatile

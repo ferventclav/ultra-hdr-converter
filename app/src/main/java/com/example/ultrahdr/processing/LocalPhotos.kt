@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.MediaStore
+import java.io.InputStream
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /** A photo stored on this phone, as Android's media store lists it. Cloud photos are never in it. */
@@ -92,27 +93,46 @@ object LocalPhotos {
         else -> album
     }
 
-    /** Whether the start of the file carries HDR labels. Enough for a badge; conversion checks properly. */
-    fun looksHdr(context: Context, uri: Uri): Boolean = runCatching {
+    /**
+     * Whether the file's header carries HDR labels. Enough for a badge and the "Not HDR" tab;
+     * conversion checks the whole file. Null when the photo can't be opened.
+     */
+    fun readsAsHdr(context: Context, uri: Uri): Boolean? = runCatching {
         // The grid checks many photos as it scrolls, so the buffers are reused, not made per photo.
         val head = spareHeads.poll() ?: ByteArray(HEAD_BYTES)
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
-                var filled = 0
-                while (filled < head.size) {
-                    val read = input.read(head, filled, head.size - filled)
-                    if (read < 0) break
-                    filled += read
-                }
-                ImageExifHelper.looksLikeUltraHdr(head, filled)
-            } ?: false
+                ImageExifHelper.looksLikeUltraHdr(head, readHeader(input, head))
+            }
         } finally {
             spareHeads.offer(head)
         }
-    }.getOrDefault(false)
+    }.getOrNull()
+
+    /**
+     * Fills [into] until the picture data starts, and returns how much was read. The labels all sit
+     * before that point, usually in the first 64 KB, so the rest of the photo is never read. A file
+     * whose blocks can't be followed is read until [into] is full.
+     */
+    internal fun readHeader(input: InputStream, into: ByteArray): Int {
+        var filled = 0
+        var block = 2
+        while (filled < into.size) {
+            val read = input.read(into, filled, minOf(READ_BYTES, into.size - filled))
+            if (read < 0) break
+            filled += read
+            while (block + 4 <= filled && into[block] == 0xFF.toByte()) {
+                if (into[block + 1] == 0xDA.toByte()) return filled
+                val length = ((into[block + 2].toInt() and 0xFF) shl 8) or (into[block + 3].toInt() and 0xFF)
+                block += 2 + length
+            }
+        }
+        return filled
+    }
 
     private val spareHeads = ConcurrentLinkedQueue<ByteArray>()
 
     /** The labels sit in the first few blocks of the file, after EXIF and its thumbnail. */
     private const val HEAD_BYTES = 256 * 1024
+    private const val READ_BYTES = 32 * 1024
 }

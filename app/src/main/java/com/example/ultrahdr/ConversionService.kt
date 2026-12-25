@@ -104,7 +104,7 @@ class ConversionService : Service() {
         )
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_notify)
-            .setContentTitle("Converting photos")
+            .setContentTitle(if (state.removing) "Removing HDR" else "Converting photos")
             .setContentText("${minOf(finished + 1, total.coerceAtLeast(1))} of ${total.coerceAtLeast(1)}")
             .setProgress(total.coerceAtLeast(1), finished, false)
             .setOngoing(true)
@@ -118,7 +118,7 @@ class ConversionService : Service() {
         val stopped = (state.phase as? Phase.Finished)?.stopped == true
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_notify)
-            .setContentTitle(summarize(state.results.values, state.photos.size, stopped).title)
+            .setContentTitle(summarize(state.results.values, state.photos.size, stopped, removing = state.removing).title)
             .setAutoCancel(true)
             .setContentIntent(openApp())
             .build()

@@ -32,10 +32,14 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.assertIsEnabled
@@ -48,9 +52,11 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.Density
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.example.ultrahdr.processing.BatchConverter
 import com.example.ultrahdr.processing.GainMapPlan
 import com.example.ultrahdr.processing.LocalPhoto
 import com.example.ultrahdr.processing.PhotoAccess
@@ -118,10 +124,10 @@ class ScreensTest {
     @Test
     fun startAfterUndo() = screen(
         "01_start_after_undo",
-        UiState(updatesWithoutAsking = true, notice = Notice("5 original photos were put back as they were.", isError = false)),
+        UiState(updatesWithoutAsking = true, notice = Notice("5 photos were put back as they were.", isError = false)),
         dark = true
     ) {
-        val line = compose.onNodeWithText("5 original photos were put back as they were.").assertIsDisplayed()
+        val line = compose.onNodeWithText("5 photos were put back as they were.").assertIsDisplayed()
         // The top bar is the status bar plus 66dp; the old card sat at 12dp, under it.
         assertTrue(line.getUnclippedBoundsInRoot().top >= 120.dp)
         compose.onNodeWithText("No photos selected.").assertDoesNotExist()
@@ -131,9 +137,9 @@ class ScreensTest {
     @Test
     fun startAfterUndoFailed() = screen(
         "01_start_after_undo_failed",
-        UiState(notice = Notice("4 original photos were put back as they were. 1 couldn't be undone.", isError = true))
+        UiState(notice = Notice("4 photos were put back as they were. 1 couldn't be undone.", isError = true))
     ) {
-        compose.onNodeWithText("4 original photos were put back as they were. 1 couldn't be undone.").assertIsDisplayed()
+        compose.onNodeWithText("4 photos were put back as they were. 1 couldn't be undone.").assertIsDisplayed()
         compose.onNodeWithText("Stop edit prompts").assertIsDisplayed()
     }
 
@@ -414,7 +420,7 @@ class ScreensTest {
     fun gallery() = galleryScreen("30_gallery", galleryState()) {
         compose.onNodeWithText("Select photos").assertIsDisplayed()
         compose.onNodeWithText("All").assertIsDisplayed()
-        compose.onNodeWithText("Camera").assertIsDisplayed()
+        compose.onNodeWithText("Not HDR").assertIsDisplayed()
         compose.onNodeWithText("Convert").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithContentDescription("Select all in this tab").assertIsOff()
         // Nothing to clear yet, so Clear is not in the bar.
@@ -432,16 +438,133 @@ class ScreensTest {
             UltraHdrTheme {
                 GalleryPage(
                     state = galleryState(access = PhotoAccess.SOME),
-                    actions = GalleryActions(chooseAlbum = { tabs++ }, allowAccess = { allowed++ }),
+                    actions = GalleryActions(chooseNotHdr = { tabs++ }, allowAccess = { allowed++ }),
                     thumbnail = paintedLocal
                 )
             }
         }
         // The tab is drawn 40 dp tall and Allow all 36 dp, the Enhance-X sizes; taps count up to 48 dp.
-        compose.onNodeWithText("Camera").performTouchInput { click(Offset(centerX, top - 3.dp.toPx())) }
+        compose.onNodeWithText("Not HDR").performTouchInput { click(Offset(centerX, top - 3.dp.toPx())) }
         assertEquals(1, tabs)
         compose.onNodeWithText("Allow all").performTouchInput { click(Offset(centerX, bottom + 3.dp.toPx())) }
         assertEquals(1, allowed)
+    }
+
+    /** Every fourth painted photo is HDR, so those are the ones this tab leaves out. */
+    private val withoutHdr = (0L until 40L).filter { it % 4 != 2L }.toSet()
+
+    @Test
+    fun galleryNotHdr() = galleryScreen("40_gallery_not_hdr", galleryState(notHdr = withoutHdr)) {
+        compose.onNodeWithText("Not HDR").assertIsDisplayed().assertIsSelected()
+        // The whole pill is clear of the 20 dp fade before the round button, and "All" still shows.
+        val pill = compose.onNodeWithText("Not HDR").getUnclippedBoundsInRoot().right
+        val button = compose.onNodeWithContentDescription("Select all in this tab").getUnclippedBoundsInRoot().left
+        assertTrue("The tab ends at $pill, the fade starts at ${button - 20.dp}", pill <= button - 19.dp)
+        compose.onNodeWithText("All").assertIsDisplayed()
+        compose.onNodeWithText("All").assertIsNotSelected()
+        compose.onAllNodes(hasContentDescription("already HDR")).assertCountEquals(0)
+    }
+
+    @Test
+    fun galleryNotHdrDark() = galleryScreen("40_gallery_not_hdr_dark", galleryState(notHdr = withoutHdr, selected = setOf(1L)), dark = true)
+
+    @Test
+    fun galleryStillChecking() = galleryScreen("41_gallery_checking", galleryState(notHdr = emptySet(), checked = 12)) {
+        compose.onNodeWithText("Checking your photos, 12 of 40").assertIsDisplayed()
+    }
+
+    @Test
+    fun galleryCheckingWithSomeFound() = galleryScreen("41_gallery_checking_some", galleryState(notHdr = setOf(0L, 1L, 3L, 4L), checked = 12), dark = true) {
+        compose.onNodeWithText("Checking your photos, 12 of 40").assertIsDisplayed()
+        compose.onNodeWithText("No photos here.").assertDoesNotExist()
+    }
+
+    @Test
+    fun galleryAllHdr() = galleryScreen("42_gallery_all_hdr", galleryState(notHdr = emptySet())) {
+        compose.onNodeWithText("Every photo here is HDR already.").assertIsDisplayed()
+    }
+
+    /** The albums follow "Not HDR", one swipe along the row. */
+    @Test
+    fun theAlbumsAreOneSwipeAway() {
+        val chosen = mutableListOf<String?>()
+        compose.setContent {
+            UltraHdrTheme { GalleryPage(galleryState(), GalleryActions(chooseAlbum = { chosen += it }), thumbnail = paintedLocal) }
+        }
+        compose.onNodeWithText("Not HDR").performTouchInput { swipeLeft(startX = centerX, endX = centerX - 200.dp.toPx()) }
+        compose.waitForIdle()
+        compose.onNodeWithText("Camera").assertIsDisplayed().performClick()
+        assertEquals(listOf<String?>("Camera"), chosen)
+    }
+
+    /** "Select all" on this tab picks what the tab shows, never the HDR photos it leaves out. */
+    @Test
+    fun selectAllOnNotHdrPicksOnlyThose() {
+        var picked = emptyList<Long>()
+        var opened = 0
+        var state by mutableStateOf(galleryState())
+        compose.setContent {
+            UltraHdrTheme {
+                GalleryPage(state, GalleryActions(toggleAll = { picked = it }, chooseNotHdr = { opened++ }), thumbnail = paintedLocal)
+            }
+        }
+        compose.onNodeWithText("Not HDR").performClick()
+        assertEquals(1, opened)
+        state = galleryState(notHdr = withoutHdr)
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Select all in this tab").performClick()
+        assertEquals(withoutHdr, picked.toSet())
+    }
+
+    @Test
+    fun removeHdrWaitsForPhotosToBePicked() {
+        var removed = 0
+        var state by mutableStateOf(galleryState())
+        compose.setContent {
+            UltraHdrTheme(darkTheme = true) { GalleryPage(state, GalleryActions(removeHdr = { removed++ }), thumbnail = paintedLocal) }
+        }
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("Remove HDR").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("Google Photos").assertIsDisplayed()
+        state = galleryState(selected = setOf(2L))
+        compose.waitForIdle()
+        compose.onNodeWithText("Remove HDR").performClick()
+        assertEquals(1, removed)
+        compose.onNodeWithText("Remove HDR").assertDoesNotExist()
+    }
+
+    @Test
+    fun removingHdr() = screen("43_removing", workingState.copy(removing = true, results = mapOf(uri(0) to noHdr(0))), dark = true) {
+        compose.onNodeWithText("Removing HDR").assertIsDisplayed()
+        compose.onNodeWithText("Removing HDR, 2 of 7").assertIsDisplayed()
+    }
+
+    @Test
+    fun hdrRemoved() {
+        val state = UiState(
+            photos = sevenPhotos.take(3),
+            results = mapOf(
+                uri(0) to noHdr(0), uri(1) to noHdr(1),
+                uri(2) to PhotoResult(uri(2), photo(2).name, Outcome.LEFT_ALONE, note = BatchConverter.NOT_OURS)
+            ),
+            phase = Phase.Finished(stopped = false), canUndo = true, removing = true
+        )
+        screen("44_removed", state) {
+            compose.onNodeWithText("HDR removed").assertIsDisplayed()
+            compose.onNodeWithText("2 put back as they were").assertIsDisplayed()
+            compose.onNodeWithText("Undo").assertIsDisplayed()
+            compose.onNodeWithText("Open Gallery").assertIsDisplayed()
+        }
+    }
+
+    private fun noHdr(i: Int) = PhotoResult(uri(i), photo(i).name, Outcome.HDR_REMOVED, output = uri(i))
+
+    /** A long batch shows how far the first look at the photos has come. */
+    @Test
+    fun preparingShowsProgress() = screen(
+        "45_preparing", UiState(photos = (0 until 8).map { photo(it).copy(checked = it < 3) }, phase = Phase.Preparing)
+    ) {
+        compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo(3f / 8f, 0f..1f))).assertExists()
     }
 
     @Test
@@ -677,7 +800,9 @@ class ScreensTest {
         selected: Set<Long> = emptySet(),
         album: String? = null,
         access: PhotoAccess = PhotoAccess.ALL,
-        cleared: Set<Long> = emptySet()
+        cleared: Set<Long> = emptySet(),
+        notHdr: Set<Long>? = null,
+        checked: Int? = null
     ): GalleryState {
         val hour = 3_600_000L
         val albums = listOf("Camera", "WhatsApp Images", "Camera", "Screenshots", "Download", "Camera", "WhatsApp Images")
@@ -686,7 +811,8 @@ class ScreensTest {
             val taken = GALLERY_NOW - hour - i * 4L * hour
             LocalPhoto(i.toLong(), uri(i), albums[i % albums.size], taken, taken)
         }
-        return GalleryState(open = true, access = access, photos = photos, album = album, selected = selected, cleared = cleared)
+        return GalleryState(open = true, access = access, photos = photos, album = album, selected = selected, cleared = cleared,
+            notHdrTab = notHdr != null, notHdr = notHdr.orEmpty(), checked = checked)
     }
 
     @Composable
@@ -695,7 +821,7 @@ class ScreensTest {
         CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) { content() }
     }
 
-    private val painted: @Composable (Uri, Modifier) -> Unit = { uri, modifier ->
+    private val painted: @Composable (Uri, Boolean, Modifier) -> Unit = { uri, _, modifier ->
         val kind = uri.lastPathSegment?.toIntOrNull() ?: 0
         val image = remember(kind) { TestScenes.bitmap(kind, 360, 360).asImageBitmap() }
         Image(image, contentDescription = null, contentScale = ContentScale.Crop, modifier = modifier)

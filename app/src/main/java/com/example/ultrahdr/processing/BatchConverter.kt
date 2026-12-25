@@ -65,6 +65,14 @@ class BatchConverter(
             var bytes = original.bytes
             val metadataBefore = ImageExifHelper.metadataKinds(bytes)
 
+            if (options.removeHdr) {
+                val (outcome, note) = removeHdr(item, original, out)
+                return@withContext result(
+                    outcome, note,
+                    output = if (outcome == Outcome.HDR_REMOVED) target?.mediaUri ?: item.uri else null
+                )
+            }
+
             // 1. HDR already? Checked when the photo was queued and again here, on the bytes in hand.
             val checks = buildList {
                 if (item.alreadyHdr) add("queue")
@@ -156,6 +164,12 @@ class BatchConverter(
 
             // 6. Save. In place never falls back to a copy.
             if (inPlace) {
+                // This version already converted it, and doing it again gave the same file.
+                if (checks.isNotEmpty() && out.length() == original.bytes.size.toLong() &&
+                    out.readBytes().contentEquals(original.bytes)
+                ) {
+                    return@withContext result(Outcome.ALREADY_HDR, PLAIN_HDR_NOTE)
+                }
                 val replaced = MediaStoreSaver.replaceInPlace(
                     context, target!!, out, original.bytes, item.name, upright = !made.kept, fileTime = fileTime
                 )
@@ -167,11 +181,11 @@ class BatchConverter(
                         kept = made.kept
                     )
                     MediaStoreSaver.InPlace.NOT_ALLOWED ->
-                        result(Outcome.LEFT_ALONE, "Android didn't allow changing this photo, so it wasn't changed.")
+                        result(Outcome.LEFT_ALONE, NOT_ALLOWED)
                     MediaStoreSaver.InPlace.NO_BACKUP ->
-                        result(Outcome.LEFT_ALONE, "Not enough free space for a safety backup, so it wasn't changed.")
+                        result(Outcome.LEFT_ALONE, NO_BACKUP)
                     MediaStoreSaver.InPlace.FAILED ->
-                        result(Outcome.FAILED, "Saving failed. The original was put back, or will be when the app next opens.")
+                        result(Outcome.FAILED, SAVE_FAILED)
                 }
             }
 
@@ -204,10 +218,43 @@ class BatchConverter(
         }
     }
 
+    /**
+     * Takes out the gain map this app stored behind the photo and puts the photo back in place.
+     * The original picture has been in the file all along, so this works at any time, long after
+     * Undo is gone. HDR from a camera, or a picture that had to be saved again, stays as it is.
+     */
+    private suspend fun removeHdr(item: PhotoItem, original: OriginalBytes, out: File): Pair<Outcome, String?> {
+        val bytes = original.bytes
+        if (UltraHdrEngine.hdrChecks(bytes).isEmpty()) return Outcome.LEFT_ALONE to NOT_HDR
+        val before = UltraHdrContainer.strip(bytes) ?: return Outcome.LEFT_ALONE to NOT_OURS
+        val target = item.target
+        if (target == null || !original.fromTarget) return Outcome.LEFT_ALONE to SaveDecision.NOT_CONFIRMED
+        // Nothing replaces the photo unless it is a readable picture and the very same one.
+        if (UltraHdrEngine.pixelCount(before) <= 0 || !UltraHdrContainer.samePicture(before, bytes)) {
+            return Outcome.FAILED to "Its HDR couldn't be taken out safely. Nothing was changed."
+        }
+        out.writeBytes(before)
+        val replaced = MediaStoreSaver.replaceInPlace(
+            context, target, out, bytes, item.name, upright = false,
+            fileTime = target.file?.lastModified()?.takeIf { it > 0 }
+        )
+        return when (replaced) {
+            MediaStoreSaver.InPlace.DONE -> Outcome.HDR_REMOVED to null
+            MediaStoreSaver.InPlace.NOT_ALLOWED -> Outcome.LEFT_ALONE to NOT_ALLOWED
+            MediaStoreSaver.InPlace.NO_BACKUP -> Outcome.LEFT_ALONE to NO_BACKUP
+            MediaStoreSaver.InPlace.FAILED -> Outcome.FAILED to SAVE_FAILED
+        }
+    }
+
     /** The finished file: its brightest boost, whether the picture was kept as it was, and whether it shrank. */
     private class Made(val peak: Float, val kept: Boolean, val downsized: Boolean)
 
     companion object {
+        const val NOT_HDR = "Not HDR, so there was nothing to take out."
+        const val NOT_OURS = "This HDR wasn't added by this app, or the app had to save the picture again, so it can't be taken out."
+        private const val NOT_ALLOWED = "Android didn't allow changing this photo, so it wasn't changed."
+        private const val NO_BACKUP = "Not enough free space for a safety backup, so it wasn't changed."
+        private const val SAVE_FAILED = "Saving failed. The original was put back, or will be when the app next opens."
         const val SMALL_CLOUD_COPY =
             "Google Photos only sent a smaller copy without camera details. For full quality, download the photo in Google Photos first."
     }

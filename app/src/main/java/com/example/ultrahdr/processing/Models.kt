@@ -37,6 +37,8 @@ enum class Outcome {
     ALREADY_HDR,
     /** Nothing bright enough to boost, so the file was left alone. */
     NO_HIGHLIGHTS,
+    /** The HDR this app added was taken out again. The picture is the one from before. */
+    HDR_REMOVED,
     /** Could not be updated safely where it is, so nothing was changed. The note says why. */
     LEFT_ALONE,
     FAILED
@@ -55,7 +57,9 @@ data class ConvertOptions(
      */
     val lossless: Boolean = true,
     /** Take the gain map back out of photos an earlier version added it to, and convert them again. */
-    val redo: Boolean = false
+    val redo: Boolean = false,
+    /** Don't convert: take out the HDR this app added, and put the photo back as it was before. */
+    val removeHdr: Boolean = false
 )
 
 data class PhotoResult(
@@ -71,4 +75,7 @@ data class PhotoResult(
     val peakBoost: Float = 1f
 ) {
     val converted: Boolean get() = outcome == Outcome.UPDATED || outcome == Outcome.COPIED
+
+    /** The photo in the gallery is not the one it was before the batch. */
+    val changed: Boolean get() = converted || outcome == Outcome.HDR_REMOVED
 }

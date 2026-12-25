@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.example.ultrahdr.processing.Outcome
 import com.example.ultrahdr.processing.PhotoItem
@@ -218,11 +219,26 @@ fun HeaderButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifie
     }
 }
 
-/** Default thumbnail: loads the photo itself. Tests swap this for a drawn stand-in. */
+/**
+ * Default thumbnail: loads the photo itself. Tests swap this for a drawn stand-in.
+ *
+ * [changed]: the batch has rewritten the file. It keeps its address, so without a new request the
+ * tile would go on showing the picture from before. The old one stays up until the new one is read.
+ */
 @Composable
-fun PhotoThumbnail(uri: Uri, modifier: Modifier = Modifier) {
+fun PhotoThumbnail(uri: Uri, changed: Boolean, modifier: Modifier = Modifier) {
     AsyncImage(
-        model = ImageRequest.Builder(LocalContext.current).data(uri).crossfade(true).build(),
+        model = ImageRequest.Builder(LocalContext.current)
+            .data(uri)
+            .memoryCacheKey(uri.toString())
+            .apply {
+                if (changed) {
+                    memoryCachePolicy(CachePolicy.WRITE_ONLY)
+                    placeholderMemoryCacheKey(uri.toString())
+                }
+            }
+            .crossfade(true)
+            .build(),
         contentDescription = null,
         contentScale = ContentScale.Crop,
         modifier = modifier
@@ -242,7 +258,7 @@ fun PhotoTile(
     state: TileState,
     result: PhotoResult?,
     onClick: () -> Unit,
-    thumbnail: @Composable (Uri, Modifier) -> Unit,
+    thumbnail: @Composable (Uri, Boolean, Modifier) -> Unit,
     modifier: Modifier = Modifier
 ) {
     // A finished photo shows its HDR version.
@@ -252,10 +268,10 @@ fun PhotoTile(
             .aspectRatio(1f)
             .clip(MaterialTheme.shapes.medium)
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(enabled = result?.converted == true, onClickLabel = "Open in Gallery", onClick = onClick)
+            .clickable(enabled = result?.changed == true, onClickLabel = "Open in Gallery", onClick = onClick)
             .semantics { contentDescription = label }
     ) {
-        thumbnail(shown, Modifier.fillMaxSize())
+        thumbnail(shown, result?.changed == true, Modifier.fillMaxSize())
 
         when (state) {
             TileState.WAITING -> Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.34f)))
@@ -270,11 +286,11 @@ fun PhotoTile(
 
         val badge = Modifier.align(Alignment.BottomStart).padding(6.dp)
         when (result?.outcome) {
-            Outcome.UPDATED, Outcome.COPIED -> Box(
+            Outcome.UPDATED, Outcome.COPIED, Outcome.HDR_REMOVED -> Box(
                 modifier = badge.size(22.dp).background(UhdrTheme.colors.accent, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Check, contentDescription = "Converted", tint = UhdrTheme.colors.onAccent, modifier = Modifier.size(15.dp))
+                Icon(Icons.Rounded.Check, contentDescription = if (result.converted) "Converted" else "HDR removed", tint = UhdrTheme.colors.onAccent, modifier = Modifier.size(15.dp))
             }
             Outcome.ALREADY_HDR -> HdrChip(badge)
             Outcome.NO_HIGHLIGHTS -> TileChip("Skipped", badge)

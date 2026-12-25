@@ -40,7 +40,7 @@ object SaveDecision {
         !f.bytesFromTarget && !f.canReadLocation ->
             SavePlan.LeaveAlone("Needs the photo location permission, or updating it would erase where it was taken.")
         !f.bytesFromTarget ->
-            SavePlan.LeaveAlone("Couldn't confirm the picked photo is the file on the phone, so the file wasn't changed.")
+            SavePlan.LeaveAlone(NOT_CONFIRMED)
         !f.isJpeg -> SavePlan.LeaveAlone("Not a JPEG, so it was left as it is.")
         f.isMotionPhoto -> SavePlan.LeaveAlone("Motion photo. Saving it again would remove its video.")
         f.pixels <= 0 -> SavePlan.LeaveAlone("Couldn't read the picture's size, so it wasn't changed.")
@@ -48,5 +48,6 @@ object SaveDecision {
         else -> SavePlan.InPlace
     }
 
+    const val NOT_CONFIRMED = "Couldn't confirm the picked photo is the file on the phone, so the file wasn't changed."
     const val TOO_LARGE = "Too large to save again safely, so it wasn't changed."
 }

@@ -93,6 +93,17 @@ class ResultSummaryTest {
     }
 
     @Test
+    fun takingHdrOutIsWordedAsThat() {
+        fun removing(vararg results: PhotoResult) = summarize(results.toList(), results.size, false, removing = true)
+        val one = removing(result(1, Outcome.HDR_REMOVED))
+        assertEquals("HDR removed", one.title)
+        assertEquals(Tone.SUCCESS, one.tone)
+        assertEquals(listOf("1 put back as it was"), one.lines.map { it.text })
+        assertEquals("Nothing needed changing", removing(result(1, Outcome.LEFT_ALONE, note = "Reason")).title)
+        assertEquals("HDR couldn't be removed", removing(result(1, Outcome.FAILED)).title)
+    }
+
+    @Test
     fun nothingToDoIsNotAnError() {
         val s = summarize(listOf(result(1, Outcome.ALREADY_HDR), result(2, Outcome.NO_HIGHLIGHTS)), 2, false)
         assertEquals("Nothing needed changing", s.title)

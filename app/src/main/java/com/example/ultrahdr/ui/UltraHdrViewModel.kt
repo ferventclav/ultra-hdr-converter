@@ -8,12 +8,14 @@ import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ultrahdr.ConversionService
 import com.example.ultrahdr.processing.BatchConverter
 import com.example.ultrahdr.processing.ConvertOptions
+import com.example.ultrahdr.processing.HdrIndex
 import com.example.ultrahdr.processing.HdrStrength
 import com.example.ultrahdr.processing.ImageExifHelper
 import com.example.ultrahdr.processing.LocalPhoto
@@ -31,6 +33,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -39,6 +44,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 sealed interface Phase {
@@ -64,7 +71,9 @@ data class UiState(
     /** The one-time question about turning media management on, shown before the first conversion. */
     val askAboutPrompts: Boolean = false,
     /** The finished batch changed photos that Undo can put back. */
-    val canUndo: Boolean = false
+    val canUndo: Boolean = false,
+    /** This batch takes HDR out of photos instead of adding it. */
+    val removing: Boolean = false
 )
 
 /** The app's own photo grid: only photos stored on the phone, so every one can be updated in place. */
@@ -78,7 +87,13 @@ data class GalleryState(
     /** Picked photo ids, in the order they were tapped. */
     val selected: Set<Long> = emptySet(),
     /** What Clear just took away, kept while its toast offers Undo. Empty the rest of the time. */
-    val cleared: Set<Long> = emptySet()
+    val cleared: Set<Long> = emptySet(),
+    /** The "Not HDR" tab is shown, instead of "All" or an album. */
+    val notHdrTab: Boolean = false,
+    /** Photos found without HDR so far. Filled the first time that tab is opened. */
+    val notHdr: Set<Long> = emptySet(),
+    /** How many photos have been checked for HDR, or null when the whole library has been. */
+    val checked: Int? = null
 )
 
 sealed class UiEvent {
@@ -119,6 +134,7 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
         get() = ConversionSession.convertJob
         set(value) { ConversionSession.convertJob = value }
     private var galleryJob: Job? = null
+    private var scanJob: Job? = null
     private val session = ConversionSession.scope
 
     /**
@@ -144,8 +160,8 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
     // Photos in
     // ------------------------------------------------------------------------------------------
 
-    /** Picked or shared photos start a new batch, which converts by itself. */
-    fun addPhotos(uris: List<Uri>) {
+    /** Picked or shared photos start a new batch, which converts (or loses its HDR) by itself. */
+    fun addPhotos(uris: List<Uri>, removeHdr: Boolean = false) {
         val phase = _state.value.phase
         if (phase is Phase.Working || phase is Phase.Preparing || phase is Phase.Undoing) return
         val fresh = uris.distinct()
@@ -157,16 +173,21 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
                 results = emptyMap(),
                 notice = null,
                 phase = Phase.Preparing,
-                canUndo = false
+                canUndo = false,
+                removing = removeHdr
             )
         }
 
         // Look at each photo off the main thread: its name, where it lives, whether it is HDR already.
         checkJob?.cancel()
+        // A few at a time: each one is read whole, so more would only fill the memory.
+        val lanes = Semaphore(CHECK_LANES)
         checkJob = session.launch(Dispatchers.IO) {
-            for (uri in fresh) {
-                val checked = check(uri)
-                _state.update { s -> s.copy(photos = s.photos.map { if (it.uri == uri) checked else it }) }
+            for (uri in fresh) launch {
+                lanes.withPermit {
+                    val checked = check(uri)
+                    _state.update { s -> s.copy(photos = s.photos.map { if (it.uri == uri) checked else it }) }
+                }
             }
         }
 
@@ -209,6 +230,7 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun closeGallery() {
+        scanJob?.cancel()
         _gallery.update { it.copy(open = false, selected = emptySet(), cleared = emptySet()) }
     }
 
@@ -217,6 +239,7 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
         if (!_gallery.value.open) return
         galleryJob?.cancel()
         galleryJob = viewModelScope.launch(Dispatchers.IO) {
+            HdrIndex.load(context)
             val access = LocalPhotos.access(context)
             val photos = if (access == PhotoAccess.NONE) emptyList() else runCatching { LocalPhotos.load(context) }.getOrDefault(emptyList())
             val ids = photos.mapTo(HashSet()) { it.id }
@@ -227,13 +250,59 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
                     photos = photos,
                     album = g.album?.takeIf { album -> photos.any { it.album == album } },
                     selected = g.selected.filterTo(LinkedHashSet()) { it in ids },
+                    // A photo converted since is a changed file, not known yet, so it leaves at once.
+                    notHdr = photos.filter { it.id in g.notHdr && HdrIndex.known(it) == false }.mapTo(HashSet()) { it.id },
                     cleared = g.cleared.filterTo(LinkedHashSet()) { it in ids }
                 )
             }
+            if (_gallery.value.notHdrTab) findNotHdr()
         }
     }
 
-    fun chooseAlbum(album: String?) = _gallery.update { it.copy(album = album) }
+    fun chooseAlbum(album: String?) = _gallery.update { it.copy(album = album, notHdrTab = false) }
+
+    fun chooseNotHdr() {
+        _gallery.update { it.copy(album = null, notHdrTab = true) }
+        findNotHdr()
+    }
+
+    /**
+     * Fills the "Not HDR" tab. What earlier visits found shows at once; the rest of the library is
+     * read newest first, and photos appear as they are found.
+     */
+    private fun findNotHdr() {
+        val before = scanJob
+        scanJob = viewModelScope.launch(Dispatchers.IO) {
+            before?.cancelAndJoin()
+            val photos = _gallery.value.photos
+            val found = photos.filter { HdrIndex.known(it) == false }.mapTo(HashSet()) { it.id }
+            val unread = photos.filter { HdrIndex.known(it) == null }
+            var checked = photos.size - unread.size
+            fun show(done: Boolean) {
+                val now = found.toSet()
+                _gallery.update { it.copy(notHdr = now, checked = if (done) null else checked) }
+            }
+            if (unread.isEmpty()) return@launch show(done = true)
+            show(done = false)
+            try {
+                var shownAt = SystemClock.elapsedRealtime()
+                for (group in unread.chunked(SCAN_LANES * 8)) {
+                    val lanes = Semaphore(SCAN_LANES)
+                    val flags = group.map { photo -> async { lanes.withPermit { photo.id to HdrIndex.check(context, photo) } } }.awaitAll()
+                    flags.forEach { (id, hdr) -> if (hdr == false) found += id }
+                    checked += group.size
+                    // Not after every group: each update lays the grid out again.
+                    if (SystemClock.elapsedRealtime() - shownAt > 250) {
+                        show(done = false)
+                        shownAt = SystemClock.elapsedRealtime()
+                    }
+                }
+                show(done = true)
+            } finally {
+                withContext(NonCancellable) { HdrIndex.save(context, photos) }
+            }
+        }
+    }
 
     // Picking again ends the chance to undo a Clear, so Undo never overwrites the new picks.
     fun togglePhoto(id: Long) = _gallery.update {
@@ -258,12 +327,17 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
     fun forgetCleared() = _gallery.update { if (it.cleared.isEmpty()) it else it.copy(cleared = emptySet()) }
 
     /** Converts the picked photos the same way as picked or shared ones. */
-    fun convertSelected() {
+    fun convertSelected() = startSelected(removeHdr = false)
+
+    /** Takes the HDR this app added back out of the picked photos. */
+    fun removeHdrFromSelected() = startSelected(removeHdr = true)
+
+    private fun startSelected(removeHdr: Boolean) {
         val g = _gallery.value
         val byId = g.photos.associateBy { it.id }
         val uris = g.selected.mapNotNull { byId[it]?.uri }
         closeGallery()
-        if (uris.isNotEmpty()) addPhotos(uris)
+        if (uris.isNotEmpty()) addPhotos(uris, removeHdr)
     }
 
     fun allowPhotoAccess() {
@@ -341,7 +415,7 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
             checkJob?.join()
             val current = _state.value
             val needConsent = current.photos
-                .filter { !it.alreadyHdr || it.redoable }
+                .filter { if (current.removing) it.redoable else !it.alreadyHdr || it.redoable }
                 .mapNotNull { it.target?.mediaUri }
                 .distinct()
             if (askToModify(needConsent, WriteRequestFor.CONVERT)) return@launch
@@ -355,27 +429,41 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
      */
     private suspend fun askToModify(photos: List<Uri>, purpose: WriteRequestFor): Boolean {
         if (photos.isEmpty() || runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)) return false
-        val request = runCatching { MediaStore.createWriteRequest(context.contentResolver, photos) }.getOrNull()
-            ?: return false
         ConversionSession.writeRequestFor = purpose
+        ConversionSession.writeRequestsLeft = photos.chunked(MAX_PER_REQUEST)
+        return askForNextGroup()
+    }
+
+    /** Sends the next request, if there is one. Android takes at most [MAX_PER_REQUEST] photos in each. */
+    private suspend fun askForNextGroup(): Boolean {
+        val group = ConversionSession.writeRequestsLeft.firstOrNull() ?: return false
+        ConversionSession.writeRequestsLeft = ConversionSession.writeRequestsLeft.drop(1)
+        val request = runCatching { MediaStore.createWriteRequest(context.contentResolver, group) }.getOrNull()
+            ?: return askForNextGroup()
         _events.emit(UiEvent.RequestWritePermission(request.intentSender))
         return true
     }
 
     fun onWritePermissionResult(granted: Boolean) {
-        val purpose = ConversionSession.writeRequestFor
-        ConversionSession.writeRequestFor = WriteRequestFor.CONVERT
-        when {
-            purpose == WriteRequestFor.UNDO -> if (granted) {
-                convertJob = session.launch { putBack() }
-            } else {
-                _state.update { it.copy(notice = Notice("Android didn't allow it, so nothing was put back.", isError = true)) }
+        if (granted) {
+            convertJob = session.launch {
+                // Once every group has been allowed, the work itself runs in this same job.
+                if (askForNextGroup()) return@launch
+                if (takeWriteRequestPurpose() == WriteRequestFor.UNDO) putBack() else run()
             }
-            granted -> convertJob = session.launch { run() }
+            return
+        }
+        ConversionSession.writeRequestsLeft = emptyList()
+        if (takeWriteRequestPurpose() == WriteRequestFor.UNDO) {
+            _state.update { it.copy(notice = Notice("Android didn't allow it, so nothing was put back.", isError = true)) }
+        } else {
             // The header says what happened and the toolbar offers Try again; no notice needed.
-            else -> _state.update { it.copy(phase = Phase.Idle) }
+            _state.update { it.copy(phase = Phase.Idle) }
         }
     }
+
+    private fun takeWriteRequestPurpose(): WriteRequestFor =
+        ConversionSession.writeRequestFor.also { ConversionSession.writeRequestFor = WriteRequestFor.CONVERT }
 
     private suspend fun run() {
         val photos = _state.value.photos
@@ -391,7 +479,7 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
         try {
             converter.convertAll(
                 items = photos,
-                options = AUTOMATIC,
+                options = if (_state.value.removing) REMOVE_HDR else AUTOMATIC,
                 onStart = { index, item ->
                     _state.update { it.copy(phase = Phase.Working(index, photos.size, item.uri, item.name)) }
                 },
@@ -403,11 +491,13 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
             _state.update { it.copy(phase = Phase.Finished(stopped = false), canUndo = undoable) }
         } catch (e: CancellationException) {
             // Stopped between two photos. Whatever was finished stays finished, and can be undone.
-            val undoable = withContext(NonCancellable + Dispatchers.IO) {
-                runCatching { UndoStore.any(context) }.getOrDefault(false)
-            }
-            _state.update {
-                it.copy(phase = if (it.results.isEmpty()) Phase.Idle else Phase.Finished(stopped = true), canUndo = undoable)
+            // The screen is updated inside the block: coming back from another thread to a stopped
+            // job throws again, which would leave the app on "Converting" for good.
+            withContext(NonCancellable) {
+                val undoable = withContext(Dispatchers.IO) { runCatching { UndoStore.any(context) }.getOrDefault(false) }
+                _state.update {
+                    it.copy(phase = if (it.results.isEmpty()) Phase.Idle else Phase.Finished(stopped = true), canUndo = undoable)
+                }
             }
             throw e
         } catch (e: Throwable) {
@@ -478,11 +568,16 @@ class UltraHdrViewModel(application: Application) : AndroidViewModel(application
         _state.update { it.copy(notice = null) }
     }
 
-    private fun photos(count: Int) = if (count == 1) "1 original photo was" else "$count original photos were"
+    private fun photos(count: Int) = if (count == 1) "1 photo was" else "$count photos were"
 
     private companion object {
         /** Version 1.9's look, originals updated in place, earlier conversions done again. */
         val AUTOMATIC = ConvertOptions(replaceOriginal = true, strength = HdrStrength.BALANCED, redo = true)
+        val REMOVE_HDR = AUTOMATIC.copy(removeHdr = true)
+        /** Android's own limit for one "Allow this app to modify" request. */
+        const val MAX_PER_REQUEST = 2000
+        const val CHECK_LANES = 3
+        const val SCAN_LANES = 4
         const val KEY_ASKED_ABOUT_PROMPTS = "asked_about_prompts"
         const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"
     }

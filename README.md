@@ -11,7 +11,10 @@ Photos are picked from the app's own grid, which lists only photos stored on the
 one converts at full quality in place. Photos still only in Google Photos can be picked from the
 ⋮ menu, and come back as smaller copies without camera details or location.
 
-There are no settings. Version 1.3, package `com.example.ultrahdr`. Built for a Samsung Galaxy
+The **Not HDR** tab in the grid lists only the photos that aren't HDR yet, from every album, so there
+is no need to look for them.
+
+There are no settings. Version 1.4, package `com.example.ultrahdr`. Built for a Samsung Galaxy
 running One UI, and it should work on any Android 14 phone that shows Ultra HDR photos.
 ## What happens to a photo
 
@@ -23,6 +26,7 @@ for a photo that has none and stores it behind the photo.
 | --- | --- |
 | JPEG stored on the phone | Updated where it is. Same file, same place and date in Gallery. |
 | Already HDR (camera or another app) | Skipped, never touched. |
+| Converted by this version before | Skipped, because the result would be the same file. |
 | No bright highlights | Skipped, because nothing would change. |
 | Cloud photo (⋮ menu, or shared from Google Photos) | An HDR copy is saved to `Pictures/UltraHDR`, named and dated the same whichever way it arrived. Converting it again replaces that copy. |
 | Not a JPEG, motion photo, or the real file can't be found | Left alone, with the reason on the result screen. |
@@ -43,6 +47,11 @@ While the original is being rewritten, a backup of it sits in the app's private 
 app is killed in that moment, the next launch puts the original back. After a batch, Undo on the
 result screen puts the originals back and deletes any new copies. The backups are deleted when
 the result screen is left or the next batch starts.
+
+HDR can also be taken out later. Pick the photos in the grid and choose **Remove HDR** in the ⋮ menu.
+The original is still inside every photo that was kept byte for byte, so it comes back exactly as it
+was, with its date, however long ago it was converted. HDR from a camera or another app stays, and so
+does the HDR in a photo that had to be saved again.
 
 A batch keeps going when the app is closed or another app is opened, with its progress in a
 notification. It can only stop between photos, never part way through one.
@@ -78,6 +87,7 @@ app/src/main/java/com/example/ultrahdr/
     BatchConverter.kt          one photo at a time: HDR check, where it may go, convert, save
     SaveDecision.kt            in place, copy or leave alone
     LocalPhotos.kt             the JPEGs on the phone for the grid, albums, HDR label check
+    HdrIndex.kt                which photos are HDR already, remembered between launches
     PhotoNames.kt              readable names for photos that arrive with cache names
     GainMapSynth.kt            which parts get brighter, and by how much
     UltraHdrEngine.kt          decoding, attaching the gain map, the decoder check
@@ -118,6 +128,10 @@ The tests run on a PC through Robolectric, with Android's real picture decoder:
 - `GainMapSynthTest`, `V19ParityTest`: the gain map
 - `ConversionRulesTest`: where each kind of photo goes, keeping the picture, dates, HDR detection,
   GPS, Undo
+- `RemoveHdrTest`: whole runs on real files: convert, convert again, take the HDR out, undo
+- `HdrIndexTest`: finding the photos that aren't HDR yet
+- `StopTest`: Stop part way through a batch ends on the result screen
+- `ThumbnailRefreshTest`: a finished photo's tile shows the new file
 - `UltraHdrContainerTest`: reading JPEG layouts and refusing odd files
 - `ScreensTest`: every screen at phone, tablet, sideways and large-text sizes, light and dark
 - `ResultSummaryTest`, `LogicTest`: wording, MPF and detection checks
@@ -141,7 +155,10 @@ labels and layout, and the decoder check is left to the phone.
 ## Known limits
 
 - Undo covers the last batch only, and only until its result screen is left. Its backups are not
-  kept while the phone has less than 2 GB free.
+  kept while the phone has less than 2 GB free. After that, Remove HDR does the same for photos that
+  were kept byte for byte.
+- Remove HDR on a photo with its own XMP (ratings, edit notes) gives back the same picture and the same
+  XMP entries, but spare blanks inside the XMP may be gone.
 - Motion photos and HEIC photos are left alone. Saving a motion photo again would drop its video,
   and Android can't store a gain map in a HEIC file, so the only way would be a second copy.
 - Text on screen is in the code, not in string resources, so the app is English only.

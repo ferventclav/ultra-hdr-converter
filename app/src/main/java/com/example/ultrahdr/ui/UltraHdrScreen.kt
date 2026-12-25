@@ -154,12 +154,14 @@ fun UltraHdrApp(viewModel: UltraHdrViewModel) {
         GalleryActions(
             close = viewModel::closeGallery,
             chooseAlbum = viewModel::chooseAlbum,
+            chooseNotHdr = viewModel::chooseNotHdr,
             toggle = viewModel::togglePhoto,
             toggleAll = viewModel::toggleAll,
             clearSelection = viewModel::clearSelection,
             undoClear = viewModel::undoClear,
             forgetCleared = viewModel::forgetCleared,
             convert = viewModel::convertSelected,
+            removeHdr = viewModel::removeHdrFromSelected,
             allowAccess = viewModel::allowPhotoAccess,
             googlePhotos = {
                 viewModel.closeGallery()
@@ -216,8 +218,8 @@ private fun PhotoResult.viewableUri(): Uri = output?.takeIf { it.scheme == "cont
 
 private const val SAMSUNG_GALLERY = "com.sec.android.gallery3d"
 
-/** A converted photo another app can be pointed at. */
-private val PhotoResult.openable: Boolean get() = converted && output != null
+/** A photo this batch changed that another app can be pointed at. */
+private val PhotoResult.openable: Boolean get() = changed && output != null
 
 /**
  * What the bar's open button says. A photo viewer is handed one photo at a time, so with
@@ -285,13 +287,17 @@ internal fun headingFor(state: UiState): Heading {
             Heading("Nothing changed", "Android wasn't allowed to update these photos. Try again and tap Allow.")
         }
         Phase.Preparing -> Heading("Getting ready", "Looking at $photos.")
-        is Phase.Working -> Heading("Converting", "${minOf(state.results.size + 1, phase.total)} of ${phase.total}.")
+        is Phase.Working -> Heading(if (state.removing) "Removing HDR" else "Converting", "${minOf(state.results.size + 1, phase.total)} of ${phase.total}.")
         Phase.Undoing -> Heading("Undoing", "Putting the photos back as they were.")
         is Phase.Finished -> {
-            val summary = summarize(state.results.values, count, phase.stopped)
+            val summary = summarize(state.results.values, count, phase.stopped, removing = state.removing)
             val info = when (summary.tone) {
                 Tone.SUCCESS -> "Tap a photo to open it in Gallery."
-                Tone.INFO -> "Photos that are HDR already, or have nothing bright to boost, stay as they are."
+                Tone.INFO -> if (state.removing) {
+                    "Only HDR added by this app can be removed."
+                } else {
+                    "Photos that are HDR already, or have nothing bright to boost, stay as they are."
+                }
                 Tone.ERROR -> if (count == 1) "Your photo was not changed." else "Your photos were not changed."
             }
             Heading(summary.title, info)
@@ -304,7 +310,7 @@ fun UltraHdrScreen(
     state: UiState,
     actions: ScreenActions,
     modifier: Modifier = Modifier,
-    thumbnail: @Composable (Uri, Modifier) -> Unit = { uri, m -> PhotoThumbnail(uri, m) }
+    thumbnail: @Composable (Uri, Boolean, Modifier) -> Unit = { uri, changed, m -> PhotoThumbnail(uri, changed, m) }
 ) {
     // The page is recorded as it is drawn, so the bars can show a blurred copy of what scrolls under them.
     val backdrop = rememberGlassBackdrop()
@@ -570,11 +576,11 @@ private fun DrawScope.glow(dark: Boolean) {
 // Photos, while converting and after
 // ----------------------------------------------------------------------------------------------
 
-private fun LazyGridScope.photoPage(state: UiState, actions: ScreenActions, thumbnail: @Composable (Uri, Modifier) -> Unit) {
+private fun LazyGridScope.photoPage(state: UiState, actions: ScreenActions, thumbnail: @Composable (Uri, Boolean, Modifier) -> Unit) {
     val phase = state.phase
     if (phase is Phase.Finished) {
         wide("summary") {
-            SummaryCard(summarize(state.results.values, state.photos.size, phase.stopped))
+            SummaryCard(summarize(state.results.values, state.photos.size, phase.stopped, removing = state.removing))
         }
     }
     itemsIndexed(state.photos, key = { _, it -> it.uri.toString() }) { index, item ->
@@ -590,7 +596,7 @@ private fun LazyGridScope.photoPage(state: UiState, actions: ScreenActions, thum
             label = "Photo ${index + 1} of ${state.photos.size}",
             state = tileState,
             result = result,
-            onClick = { if (result?.converted == true) actions.openResult(result) },
+            onClick = { if (result?.changed == true) actions.openResult(result) },
             thumbnail = thumbnail,
             modifier = Modifier.animateItem()
         )
@@ -674,7 +680,12 @@ private fun BottomBar(state: UiState, actions: ScreenActions, backdrop: GlassBac
                     Box(Modifier.fillMaxWidth().padding(6.dp)) {
                         when (shown) {
                             BarMode.PICK -> PrimaryButton("Select photos", actions.pickPhotos, Modifier.fillMaxWidth(), icon = Icons.Rounded.AddPhotoAlternate)
-                            BarMode.PREPARING -> ProgressRow("Getting photos ready", null, "Cancel", actions.clearPhotos, warns = false)
+                            BarMode.PREPARING -> {
+                                val count = state.photos.size
+                                // One photo is over in a moment. A long batch shows how far along it is.
+                                val progress = if (count > 1) state.photos.count { it.checked }.toFloat() / count else null
+                                ProgressRow("Getting photos ready", progress, "Cancel", actions.clearPhotos, warns = false)
+                            }
                             BarMode.RETRY -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 SecondaryButton("Cancel", actions.clearPhotos)
                                 PrimaryButton("Try again", actions.tryAgain, Modifier.weight(1f))
@@ -683,7 +694,7 @@ private fun BottomBar(state: UiState, actions: ScreenActions, backdrop: GlassBac
                                 val total = (state.phase as? Phase.Working)?.total ?: state.photos.size
                                 val finished = state.results.size
                                 ProgressRow(
-                                    label = "Converting ${minOf(finished + 1, total)} of $total",
+                                    label = "${if (state.removing) "Removing HDR," else "Converting"} ${minOf(finished + 1, total)} of $total",
                                     progress = if (total == 0) 0f else finished.toFloat() / total,
                                     action = "Stop",
                                     onAction = actions.stop

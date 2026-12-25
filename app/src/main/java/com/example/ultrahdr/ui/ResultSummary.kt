@@ -21,7 +21,15 @@ data class Summary(
     val reassurance: String?
 )
 
-fun summarize(results: Collection<PhotoResult>, total: Int, stopped: Boolean, redo: Boolean = false): Summary {
+fun summarize(
+    results: Collection<PhotoResult>,
+    total: Int,
+    stopped: Boolean,
+    redo: Boolean = false,
+    /** The batch took HDR out of photos instead of adding it. */
+    removing: Boolean = false
+): Summary {
+    val removed = results.count { it.outcome == Outcome.HDR_REMOVED }
     val leftAlone = results.count { it.outcome == Outcome.LEFT_ALONE }
     val updated = results.count { it.outcome == Outcome.UPDATED }
     val copied = results.count { it.outcome == Outcome.COPIED }
@@ -32,6 +40,8 @@ fun summarize(results: Collection<PhotoResult>, total: Int, stopped: Boolean, re
     val notStarted = (total - results.size).coerceAtLeast(0)
 
     val title = when {
+        removed > 0 -> "HDR removed"
+        removing && failed > 0 -> "HDR couldn't be removed"
         converted == 1 -> "1 photo is now HDR"
         converted > 1 -> "$converted photos are now HDR"
         failed == 1 && results.size == 1 -> "This photo couldn't be converted"
@@ -39,7 +49,7 @@ fun summarize(results: Collection<PhotoResult>, total: Int, stopped: Boolean, re
         else -> "Nothing needed changing"
     }
     val tone = when {
-        converted > 0 -> Tone.SUCCESS
+        converted > 0 || removed > 0 -> Tone.SUCCESS
         failed > 0 -> Tone.ERROR
         else -> Tone.INFO
     }
@@ -51,6 +61,7 @@ fun summarize(results: Collection<PhotoResult>, total: Int, stopped: Boolean, re
             val what = if (copied == 1) "copy" else "copies"
             add(SummaryLine(LineKind.COPIED, "$copied $what in the ${MediaStoreSaver.COPY_FOLDER} album"))
         }
+        if (removed > 0) add(SummaryLine(LineKind.UPDATED, "$removed put back as ${if (removed == 1) "it was" else "they were"}"))
         if (alreadyHdr > 0) add(SummaryLine(LineKind.SKIPPED, "$alreadyHdr skipped, already HDR"))
         if (noHighlights > 0) {
             add(SummaryLine(LineKind.SKIPPED, "$noHighlights skipped, no bright highlights"))
